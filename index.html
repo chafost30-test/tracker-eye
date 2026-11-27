@@ -42,10 +42,11 @@ h2{font:600 11px var(--mono);text-transform:uppercase;letter-spacing:.12em;color
 .center{min-height:0;display:flex;justify-content:center;align-items:flex-start}
 .stage{position:relative;background:#000;border:1px solid var(--line);border-radius:6px;overflow:hidden;aspect-ratio:16/9;width:100%;max-width:calc((100vh - 70px) * 16 / 9)}
 .stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;cursor:crosshair}
-.stage.dual{aspect-ratio:32/9;max-width:calc((100vh - 70px) * 32 / 9)}
-.stage.dual #view{right:50%;width:50%} .stage.dual #view2{left:50%;width:50%}
-.stage.dual #msg2{left:50%}
-.stage.dual::after{content:"";position:absolute;top:0;bottom:0;left:50%;border-left:2px solid var(--line);pointer-events:none}
+/* Two cameras: stacked, Cam 1 on top, Cam 2 below */
+.stage.dual{aspect-ratio:8/9;max-width:calc((100vh - 70px) * 8 / 9)}
+.stage.dual #view{bottom:50%;height:50%} .stage.dual #view2{top:50%;height:50%}
+.stage.dual #msg{bottom:50%} .stage.dual #msg2{top:50%}
+.stage.dual::after{content:"";position:absolute;left:0;right:0;top:50%;border-top:2px solid var(--line);pointer-events:none}
 .stage .msg{position:absolute;inset:0;z-index:2;pointer-events:none;display:grid;place-items:center;color:var(--dim);text-align:center;padding:24px}
 .hud{position:absolute;left:10px;top:10px;font-size:12px;background:rgba(0,0,0,.55);padding:6px 8px;border-radius:4px;pointer-events:none;font-variant-numeric:tabular-nums}
 
