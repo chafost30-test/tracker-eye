@@ -290,7 +290,15 @@ function makeCam(i, vidId, cvId, msgId){
   return {i, name: `Cam ${i+1}`, vid: $(vidId), cv: cvEl, ctx: cvEl.getContext('2d', {willReadFrequently: true}), msg: $(msgId),
     snap: snapC, sctx: snapC.getContext('2d', {willReadFrequently: true}), stream: null, replay: false, res: '',
     rulers: {far: null, near: null}, trail: [], last: null, track: null, holdMiss: 0, trackId: 0, trackStart: 0,
-    dets: [], raw: [], clock: 0, clockSet: false, disagree: 0, frames: 0, fpsT: performance.now(), fps: 0, lockedAt: -1e9, state: '—', looping: false};
+    dets: [], raw: [], clock: 0, clockSet: false, disagree: 0, frames: 0, fpsT: performance.now(), fps: 0, lockedAt: -1e9, state: '—', looping: false,
+    adapt: null, adaptAt: -1e9, lastGood: null};
+}
+// Two webcams see the same ball as different colours (one may be washed out by a bright window),
+// so each sample remembers the camera it was clicked in: a plain click replaces only THAT camera's
+// colour. Both cameras match every sample (tested on real runs: one click from one spot never covers
+// how the ball looks everywhere in that camera). `adapt` is the colour a camera re-learned by itself.
+function camSamples(cam){
+  return cam.adapt ? samples.concat([cam.adapt]) : samples;
 }
 const cams = [makeCam(0, 'vid', 'view', 'msg'), makeCam(1, 'vid2', 'view2', 'msg2')];
 let cv = cams[0].cv, ctx = cams[0].ctx;                 // the camera currently being drawn
@@ -301,7 +309,7 @@ const primary = () => activeCams()[0] || cams[0];
 // The shared 3D track: world points from every camera, triangulated when both see the ball
 const F = {trail: [], pr: null, t: -1e9, id: 0, start: 0, lastAccept: -1e9, kind: '', gap: null, angle: null};
 function resetTracking(){
-  for(const c of cams){ c.trail = []; c.last = null; c.track = null; c.dets = []; c.raw = []; c.holdMiss = 0; c.disagree = 0; }
+  for(const c of cams){ c.trail = []; c.last = null; c.track = null; c.dets = []; c.raw = []; c.holdMiss = 0; c.disagree = 0; c.adapt = null; c.lastGood = null; }
   F.trail = []; F.pr = null; F.t = -1e9; F.lastAccept = -1e9; F.lastStereo = -1e9; F.lastByCam = [-1e9, -1e9]; mapTrail = []; viewPred = null;
 }
 
@@ -346,6 +354,7 @@ function layout(){
   cams[0].cv.hidden = !show0; cams[1].cv.hidden = !show1;
   if(!show1) cams[1].msg.hidden = true;
   $('stage').classList.toggle('dual', show0 && show1);
+  renderSwatches();
 }
 
 $('start').onclick = () => startCam(cams[0], $('cam').value || undefined);
@@ -379,15 +388,21 @@ for(const cam of cams) cam.cv.addEventListener('click', ev => {
   const med = a => a.sort((m,n)=>m-n)[a.length>>1];
   const hsv = [(Math.atan2(hy,hx)*180/Math.PI+360)%360, med(good.map(g=>g[0][1])), med(good.map(g=>g[0][2]))];
   const R = med(good.map(g=>g[1])), G = med(good.map(g=>g[2])), B = med(good.map(g=>g[3]));
-  if(!ev.shiftKey) samples = [];
-  samples.push({hsv, rgb:`rgb(${R},${G},${B})`});
+  // a plain click replaces THIS camera's colour (and old untagged samples); Shift adds to it
+  if(!ev.shiftKey) samples = samples.filter(s => s.cam != null && s.cam !== cam.i);
+  samples.push({hsv, rgb:`rgb(${R},${G},${B})`, cam: cam.i});
   resetTracking(); renderSwatches();
 });
 function renderSwatches(){
-  $('sws').innerHTML = samples.length ? samples.map(s=>`<i style="background:${s.rgb}"></i>`).join('') : '<i></i>';
-  $('swtxt').textContent = samples.length
-    ? `${samples.length} sample${samples.length>1?'s':''}` + (samples.length===1?` · hue ${samples[0].hsv[0]|0}°`:'')
-    : 'Click the target in the video';
+  const sw = s => `<i style="background:${s.rgb}" title="${s.cam == null ? 'both cameras' : 'Cam ' + (s.cam + 1)}"></i>`;
+  $('sws').innerHTML = samples.length ? samples.map(sw).join('') : '<i></i>';
+  if(!samples.length){ $('swtxt').textContent = 'Click the target in the video'; return; }
+  const n = i => samples.filter(s => s.cam === i).length, any = samples.some(s => s.cam == null);
+  let t = any && !n(0) && !n(1) ? `${samples.length} sample${samples.length > 1 ? 's' : ''} (both cameras)` : `Cam 1: ${n(0)} · Cam 2: ${n(1)}`;
+  // camera 2 running without its own colour: it borrows camera 1's, which may not match how it sees the ball
+  const missing = cams.filter(c => isActive(c) && !n(c.i) && !any);
+  if(activeCams().length > 1 && missing.length) t += ` · click the ball in ${missing.map(c => c.name).join(' and ')}'s picture too`;
+  $('swtxt').textContent = t;
 }
 $('clear').onclick = () => { samples = []; resetTracking(); renderSwatches(); };
 $('merge').oninput = e => $('mergev').textContent = e.target.value;
@@ -793,15 +808,20 @@ function findTarget(cam, W, H, t){
   const img = wctx.getImageData(0,0,w,h), d = img.data;
   const tol = +$('tol').value, N = w*h, k = +$('strict').value/100;
 
-  // 1. Colour match: a pixel is a "hit" if it is close to ANY sample
-  const hit = new Uint8Array(N);
-  for(let i=0,p=0;i<d.length;i+=4,p++){
-    const [hh,ss,vv] = rgbToHsv(d[i],d[i+1],d[i+2]);
-    for(const {hsv:[th,ts,tv]} of samples){
+  // 1. Colour match: a pixel is a "hit" if it is close to ANY of this camera's samples
+  const hit = new Uint8Array(N), list = camSamples(cam);
+  const matches = (hh, ss, vv, relax) => {
+    for(const {hsv:[th,ts,tv]} of list){
       let dh = Math.abs(hh-th); if(dh>180) dh=360-dh;
       // brightness counts less than saturation: dim light darkens colours but keeps them just as saturated
-      if(dh < tol && ss > Math.max(ts*k, 0.2) && vv > Math.max(tv*k*0.45, 0.12)){ hit[p]=1; break; }
+      if(!relax){ if(dh < tol && ss > Math.max(ts*k, 0.2) && vv > Math.max(tv*k*0.45, 0.12)) return true; }
+      else if(dh < tol*1.6 && ss > Math.max(ts*k*0.55, 0.12) && vv > Math.max(tv*k*0.3, 0.06)) return true;   // re-finding after a lighting change
     }
+    return false;
+  };
+  for(let i=0,p=0;i<d.length;i+=4,p++){
+    const [hh,ss,vv] = rgbToHsv(d[i],d[i+1],d[i+2]);
+    if(matches(hh, ss, vv, false)) hit[p]=1;
   }
   // 2. Merge: grow each hit by `gap` cells so thin parts join into one blob
   const gap = +$('merge').value;
@@ -814,28 +834,32 @@ function findTarget(cam, W, H, t){
                           run=1e9; for(let y=h-1;y>=0;y--){ if(tmp[y*w+x]) run=y; if(run-y<=gap) grown[y*w+x]=1; } }
   }
   // 3. Connected blobs (box and counts from real colour hits only)
-  const label = new Int32Array(N), stack = [], comps = [];
-  let id = 0;
-  for(let p=0;p<N;p++){
-    if(!grown[p] || label[p]) continue;
-    id++; label[p]=id; stack.push(p);
-    let cnt=0, sx=0, sy=0, x0=w, y0=h, x1=0, y1=0;
-    while(stack.length){
-      const q = stack.pop(), qx = q%w, qy = (q/w)|0;
-      if(hit[q]){ cnt++; sx+=qx; sy+=qy; if(qx<x0)x0=qx; if(qx>x1)x1=qx; if(qy<y0)y0=qy; if(qy>y1)y1=qy; }
-      if(qx>0   && grown[q-1] && !label[q-1]){label[q-1]=id;stack.push(q-1);}
-      if(qx<w-1 && grown[q+1] && !label[q+1]){label[q+1]=id;stack.push(q+1);}
-      if(qy>0   && grown[q-w] && !label[q-w]){label[q-w]=id;stack.push(q-w);}
-      if(qy<h-1 && grown[q+w] && !label[q+w]){label[q+w]=id;stack.push(q+w);}
+  const blobsOf = (hitA, grownA) => {
+    const lab = new Int32Array(N), stack = [], out = [];
+    let id = 0;
+    for(let p=0;p<N;p++){
+      if(!grownA[p] || lab[p]) continue;
+      id++; lab[p]=id; stack.push(p);
+      let cnt=0, sx=0, sy=0, x0=w, y0=h, x1=0, y1=0;
+      while(stack.length){
+        const q = stack.pop(), qx = q%w, qy = (q/w)|0;
+        if(hitA[q]){ cnt++; sx+=qx; sy+=qy; if(qx<x0)x0=qx; if(qx>x1)x1=qx; if(qy<y0)y0=qy; if(qy>y1)y1=qy; }
+        if(qx>0   && grownA[q-1] && !lab[q-1]){lab[q-1]=id;stack.push(q-1);}
+        if(qx<w-1 && grownA[q+1] && !lab[q+1]){lab[q+1]=id;stack.push(q+1);}
+        if(qy>0   && grownA[q-w] && !lab[q-w]){lab[q-w]=id;stack.push(q-w);}
+        if(qy<h-1 && grownA[q+w] && !lab[q+w]){lab[q+w]=id;stack.push(q+w);}
+      }
+      if(cnt) out.push({id,cnt,sx,sy,x0,y0,x1,y1});
     }
-    if(cnt) comps.push({id,cnt,sx,sy,x0,y0,x1,y1});
-  }
+    return {lab, out};
+  };
+  const {lab: label, out: comps} = blobsOf(hit, grown);
   // 4. Shape: filled rows → second moments → centre, diameter (shortest axis), roundness
-  const shapeOf = b => {
+  const shapeOf = (b, hitA = hit, labA = label) => {
     let S0=0, Sx=0, Sy=0, Sxx=0, Syy=0, Sxy=0;
     for(let y=b.y0; y<=b.y1; y++){
       let a=-1, e=-1; const row=y*w;
-      for(let x=b.x0; x<=b.x1; x++){ const q=row+x; if(hit[q] && label[q]===b.id){ if(a<0) a=x; e=x; } }
+      for(let x=b.x0; x<=b.x1; x++){ const q=row+x; if(hitA[q] && labA[q]===b.id){ if(a<0) a=x; e=x; } }
       if(a<0) continue;
       const cnt=e-a+1, sx=cnt*(a+e)/2, sxx=(e*(e+1)*(2*e+1) - (a-1)*a*(2*a-1))/6;
       S0+=cnt; Sx+=sx; Sy+=cnt*y; Sxx+=sxx; Syy+=cnt*y*y; Sxy+=sx*y;
@@ -846,6 +870,42 @@ function findTarget(cam, W, H, t){
     const half=(cxx+cyy)/2, rad=Math.sqrt(((cxx-cyy)/2)**2 + cxy*cxy);
     const lmin=Math.max(half-rad, 0), lmax=half+rad;
     return {u:(mx+0.5)*s, v:(my+0.5)*s, d:4*Math.sqrt(lmin)*s, round: lmax > 0 ? Math.sqrt(lmin/lmax) : 0, fill: b.cnt/S0};
+  };
+  // 4b. A ball touching a hand, a leg or a wood floor merges with it into one blob that isn't
+  //     round. Find the biggest disc that fits inside the blob (a distance map): if it's the size the
+  //     ball was a moment ago, that disc is the ball.
+  const discIn = (b, refD, near) => {
+    const bw = b.x1 - b.x0 + 3, bh = b.y1 - b.y0 + 3, M = new Uint8Array(bw*bh), Dm = new Uint16Array(bw*bh);
+    for(let y = b.y0; y <= b.y1; y++) for(let x = b.x0; x <= b.x1; x++){ const q = y*w + x; if(hit[q] && label[q] === b.id) M[(y - b.y0 + 1)*bw + (x - b.x0 + 1)] = 1; }
+    // close small holes (a basketball's black seams) with a 3×3 grow-then-shrink
+    const grow = A => { const o = new Uint8Array(A.length); for(let y = 1; y < bh-1; y++) for(let x = 1; x < bw-1; x++){ let m = 0; for(let j = -1; j <= 1 && !m; j++) for(let i = -1; i <= 1; i++) if(A[(y+j)*bw + x+i]){ m = 1; break; } o[y*bw + x] = m; } return o; };
+    const shrink = A => { const o = new Uint8Array(A.length); for(let y = 1; y < bh-1; y++) for(let x = 1; x < bw-1; x++){ let m = 1; for(let j = -1; j <= 1 && m; j++) for(let i = -1; i <= 1; i++) if(!A[(y+j)*bw + x+i]){ m = 0; break; } o[y*bw + x] = m; } return o; };
+    const C = shrink(grow(M));
+    // two-pass 3-4 chamfer distance (3 = one cell)
+    for(let p = 0; p < C.length; p++) Dm[p] = C[p] ? 9999 : 0;
+    for(let y = 1; y < bh-1; y++) for(let x = 1; x < bw-1; x++){ const p = y*bw + x; if(!Dm[p]) continue;
+      Dm[p] = Math.min(Dm[p], Dm[p-1] + 3, Dm[p-bw] + 3, Dm[p-bw-1] + 4, Dm[p-bw+1] + 4); }
+    for(let y = bh-2; y >= 1; y--) for(let x = bw-2; x >= 1; x--){ const p = y*bw + x; if(!Dm[p]) continue;
+      Dm[p] = Math.min(Dm[p], Dm[p+1] + 3, Dm[p+bw] + 3, Dm[p+bw+1] + 4, Dm[p+bw-1] + 4); }
+    // every local peak whose disc is the ball's size; keep the one nearest to where the ball should be
+    const rLo = 0.65*refD/(2*s)*3, rHi = 1.35*refD/(2*s)*3, nx = near[0]/s - 0.5, ny = near[1]/s - 0.5;
+    let bp = -1, bd = Infinity;
+    for(let y = 1; y < bh-1; y++) for(let x = 1; x < bw-1; x++){ const p = y*bw + x, v = Dm[p];
+      if(v < 6 || v < rLo || v > rHi) continue;
+      if(v < Dm[p-1] || v < Dm[p+1] || v < Dm[p-bw] || v < Dm[p+bw] || v < Dm[p-bw-1] || v < Dm[p-bw+1] || v < Dm[p+bw-1] || v < Dm[p+bw+1]) continue;
+      const dd = Math.hypot(x - 1 + b.x0 - nx, y - 1 + b.y0 - ny); if(dd < bd){ bd = dd; bp = p; } }
+    if(bp < 0) return null;
+    const r = Dm[bp]/3, px = bp % bw - 1 + b.x0, py = ((bp / bw)|0) - 1 + b.y0;
+    // sub-pixel centre: the middle of the ball's own pixels inside that disc
+    let inside = 0, filled = 0, sx = 0, sy = 0;
+    for(let y = Math.ceil(py - r); y <= py + r; y++) for(let x = Math.ceil(px - r); x <= px + r; x++){
+      if((x - px)**2 + (y - py)**2 > r*r || x < 0 || y < 0 || x >= w || y >= h) continue;
+      inside++; if(C[(y - b.y0 + 1)*bw + (x - b.x0 + 1)]){ filled++; sx += x; sy += y; } }
+    if(!filled) return null;
+    const cx = sx/filled, cy = sy/filled;
+    const x0 = Math.max(0, Math.floor(cx - r)), y0 = Math.max(0, Math.floor(cy - r)), x1 = Math.min(w-1, Math.ceil(cx + r)), y1 = Math.min(h-1, Math.ceil(cy + r));
+    return {...b, x0, y0, x1, y1, cnt: filled, merged: true, edge: false,
+      shape: {u: (cx + 0.5)*s, v: (cy + 0.5)*s, d: 2*r*s, round: 0.75, fill: inside ? filled/inside : 0}};
   };
   // 5. Pick the target. Ball mode: only round, solid blobs. Every mode: prefer the blob
   //    nearest to where the target should be NOW. With calibrated cameras that comes from
@@ -859,7 +919,6 @@ function findTarget(cam, W, H, t){
     b.shape = shapeOf(b);
     b.at = wantRound && b.shape ? [b.shape.u, b.shape.v] : [b.sx/b.cnt*s, b.sy/b.cnt*s];
   }
-  if(wantRound) cands = cands.filter(b => b.shape && b.shape.fill >= 0.75 && b.shape.round >= (b.edge ? 0.35 : 0.7));
   let expect = null; const c = calib(cam);
   if(c && F.pr && F.pr.atW && t - F.t < 400){
     const p = worldToPx(c, F.pr.atW(Math.max(0, (t - F.t)/1000)));
@@ -869,23 +928,76 @@ function findTarget(cam, W, H, t){
     const p = cam.track.at((t - cam.track.t)/1000);
     if(p) expect = {x:p[0], y:p[1], r: Math.max(cam.track.d*3, W*0.12)};
   }
+  // How big should the ball look, and where? Only from THIS camera's own lock a moment ago (a guess
+  // from the other camera is not precise enough: it can land on a door edge of the same colour).
+  const lg = cam.lastGood, recent = lg && t - lg.t < 300;
+  const refD = recent ? lg.d : null;
+  let near = null;
+  if(recent){ const p = cam.track && t - cam.track.t < 300 ? cam.track.at((t - cam.track.t)/1000) : null; near = p || [lg.u, lg.v]; }
+  if(wantRound){
+    const okShape = b => b.shape && b.shape.fill >= 0.75 && b.shape.round >= (b.edge ? 0.35 : 0.7);
+    const merged = [];
+    // only when we know how big the ball should look and where it should be
+    if(refD && near) for(const b of cands) if(!okShape(b)){ const m = discIn(b, refD, near);
+      if(m && m.shape.fill >= 0.8 && m.shape.d > 0.8*refD && m.shape.d < 1.25*refD && Math.hypot(m.shape.u - near[0], m.shape.v - near[1]) < 0.75*refD){ m.at = [m.shape.u, m.shape.v]; merged.push(m); } }
+    cands = cands.filter(okShape).concat(merged);
+  }
   const score = b => wantRound ? b.shape.round * b.shape.fill + b.cnt * 1e-6 : b.cnt;
-  const biggest = () => cands.reduce((m, b) => !m || score(b) > score(m) ? b : m, null);
+  // Size check in real feet (needs the rulers), used when picking up a NEW target: how far away a
+  // blob must be for a ball this size to look that big. If that puts it feet under the floor, it's
+  // a speck, not the ball. (Not used while following the ball: a blurred ball can fail it.)
+  const sizeFits = b => { if(!wantRound || !c || b.edge || !b.shape) return true; const P = atDepth(c, b.shape.u, b.shape.v, c.f*ballD()/b.shape.d); return P.up > -2; };
+  const biggest = () => cands.filter(sizeFits).reduce((m, b) => !m || score(b) > score(m) ? b : m, null);
   let best = null, holding = false, fresh = !expect, switched = false;
   if(expect){
     let bd = Infinity;
-    for(const b of cands){ const dd = Math.hypot(b.at[0]-expect.x, b.at[1]-expect.y); if(dd < expect.r && dd < bd){ bd = dd; best = b; } }
+    // while following the ball, a blob far smaller or bigger than it was a moment ago is something else
+    const lastD = wantRound && cam.last && t - cam.last.t < 600 ? cam.last.d : null;
+    const sizeLike = b => !lastD || !b.shape || (b.shape.d > 0.4*lastD && b.shape.d < 2.5*lastD);
+    for(const b of cands){ const dd = Math.hypot(b.at[0]-expect.x, b.at[1]-expect.y); if(dd < expect.r && dd < bd && sizeLike(b)){ bd = dd; best = b; } }
     // If the OTHER camera is feeding the shared 3D track right now, this camera probably just
     // can't see the ball (blocked): wait longer before grabbing something else of the same colour.
     const otherHasIt = !!c && t - (F.lastByCam?.[1 - cam.i] ?? -1e9) < 150;
     if(!best && cands.length){ if(++cam.holdMiss < (otherHasIt ? 45 : 6)) holding = true; else { best = biggest(); fresh = true; switched = true; } }
   } else best = biggest();
+  // 5b. Lost a ball that was sitting still, and nothing else matches? The light probably changed
+  //     (a lamp switched off, the webcam re-adjusted) and its colour drifted. Look again around
+  //     where it was with a looser colour match; if a ball-sized round blob is there, take it and
+  //     re-learn its colour from it.
+  let relaxed = null;
+  if(wantRound && !best && !holding && lg && lg.still && t - lg.t < 5000){
+    const R = Math.max(lg.d*2.5, W*0.06)/s, cx = lg.u/s, cy = lg.v/s, rh = new Uint8Array(N);
+    for(let y = Math.max(0, Math.floor(cy - R)); y <= Math.min(h-1, Math.ceil(cy + R)); y++)
+      for(let x = Math.max(0, Math.floor(cx - R)); x <= Math.min(w-1, Math.ceil(cx + R)); x++){
+        const p = y*w + x, i = p*4, q = rgbToHsv(d[i], d[i+1], d[i+2]); if(matches(q[0], q[1], q[2], true)) rh[p] = 1; }
+    const {lab, out} = blobsOf(rh, rh); let pd = Infinity;
+    for(const b of out){
+      if(b.cnt < minCells*0.5) continue;
+      const sh = shapeOf(b, rh, lab); if(!sh || sh.fill < 0.7 || sh.round < 0.65 || sh.d < 0.6*lg.d || sh.d > 1.6*lg.d) continue;
+      const dd = Math.hypot(sh.u - lg.u, sh.v - lg.v);
+      if(dd < pd){ pd = dd; relaxed = {...b, shape: sh, at: [sh.u, sh.v], edge: false, relaxed: true, hitA: rh, labA: lab}; }
+    }
+    if(relaxed){ best = relaxed; fresh = true; }
+  }
+  // Is the locked ball moving? (a moving ball is blurred, so it looks less like the library's still photos)
+  let moving = false;
+  const tr = cam.trail, tl = tr[tr.length - 1];
+  if(tl && t - tl.t < 300){ let j = tr.length - 1; while(j > 0 && tl.t - tr[j].t < 250) j--;
+    const dt = (tl.t - tr[j].t)/1000; if(dt > 0.1) moving = Math.hypot(tl.x - tr[j].x, tl.y - tr[j].y)/dt > Math.max(60, 1.5*tl.d); }
   // 6. Library double-check (per camera)
   const passed = new Set(cands);
-  const vd = Learn.check({best, cands, fresh, s, t, rank: score, key: cam.i});
+  const vd = Learn.check({best, cands: relaxed ? [relaxed] : fresh ? cands.filter(sizeFits) : cands, fresh, s, t, rank: score, key: cam.i, moving});
   best = vd.best;
   if(vd.dropped){ cam.track = null; cam.last = null; }
-  if(best) cam.holdMiss = 0;
+  if(best){
+    cam.holdMiss = 0;
+    const sh = best.shape;
+    if(wantRound && sh){
+      cam.lastGood = {u: best.at[0], v: best.at[1], d: sh.d, t, still: !moving};
+      // keep re-learning the ball's colour from clean, round locks, so slow lighting changes are followed
+      if(best.relaxed || (t - cam.adaptAt > 250 && !best.merged && sh.fill >= 0.8 && sh.round >= 0.75 && (!vd.v || vd.v.ok))) adaptColour(cam, best, d, w, best.hitA || hit, best.labA || label, tol);
+    }
+  }
   if($('mask').checked){
     for(let p=0,i=0;p<N;p++,i+=4){
       const v = hit[p] ? (best && label[p]===best.id ? 255 : 150) : (best && label[p]===best.id) ? 110 : grown[p] ? 45 : 0;
@@ -902,13 +1014,37 @@ function findTarget(cam, W, H, t){
           tooMuch: comps.some(b => b.cnt > N*0.25)};
 }
 
+// The camera's own re-learned colour: the ball's pixels right now (hue averaged around the
+// colour wheel, middle saturation and brightness). It never strays further than 1.5× the
+// tolerance from a colour you clicked, so it can't wander off onto the floor or a wall.
+function adaptColour(cam, b, d, w, hitA, labA, tol){
+  const hx = [], ss = [], vs = []; let cx = 0, cy = 0;
+  for(let y = b.y0; y <= b.y1; y++) for(let x = b.x0; x <= b.x1; x++){
+    const p = y*w + x; if(!hitA[p] || labA[p] !== b.id) continue;
+    const i = p*4, q = rgbToHsv(d[i], d[i+1], d[i+2]); cx += Math.cos(q[0]*Math.PI/180); cy += Math.sin(q[0]*Math.PI/180); ss.push(q[1]); vs.push(q[2]);
+  }
+  if(ss.length < 6) return;
+  const med = a => a.sort((m, n) => m - n)[a.length >> 1];
+  let hsv = [(Math.atan2(cy, cx)*180/Math.PI + 360) % 360, med(ss), med(vs)];
+  const base = samples.filter(s => s.cam === cam.i).length ? samples.filter(s => s.cam === cam.i) : samples;
+  const hd = (a, c) => { const x = Math.abs(a - c); return x > 180 ? 360 - x : x; };
+  if(!base.some(s => hd(s.hsv[0], hsv[0]) < tol*1.5)) return;
+  if(cam.adapt && !b.relaxed){                   // smooth it: 70% old, 30% new
+    const o = cam.adapt.hsv, a = 0.7, ang = Math.atan2(a*Math.sin(o[0]*Math.PI/180) + (1-a)*Math.sin(hsv[0]*Math.PI/180), a*Math.cos(o[0]*Math.PI/180) + (1-a)*Math.cos(hsv[0]*Math.PI/180));
+    hsv = [(ang*180/Math.PI + 360) % 360, a*o[1] + (1-a)*hsv[1], a*o[2] + (1-a)*hsv[2]];
+  }
+  cam.adapt = {hsv, cam: cam.i, auto: true}; cam.adaptAt = cam.lastGood.t;
+}
+
 // =========================================================================
 // Fusion: turn one camera's detection into a 3D point and add it to the shared track
 // =========================================================================
 const ballD = () => (+$('balld').value || 9.4) / 12;
 // one camera alone: distance from the ball's size (anywhere) and from the floor (if rolling)
 function ballWorldMono(c, p, D){
-  if(p.edge || p.d < 4) return null;
+  // a ball found inside a merged blob (touching a hand) has only a rough size: no one-camera 3D from it.
+  // (Tested: feeding it into the 3D track pulled the track off course on real runs.)
+  if(p.edge || p.merged || p.d < 4) return null;
   return {air: atDepth(c, p.u, p.v, c.f * D / p.d), floor: pxToPlane(c, p.u, p.v, D/2)};
 }
 // Two webcams never take frames at exactly the same moment. So when a new frame arrives,
@@ -959,6 +1095,12 @@ function fuse(cam, c, det, model){
       const s = triangulate(c, prev.u + k*(det.u - prev.u), prev.v + k*(det.v - prev.v), oc, od.u, od.v);
       // trust it only if the lines of sight really meet, from different enough angles
       if(!s || s.angle < 3*Math.PI/180 || s.gap > Math.max(0.25, 0.04*s.range)) continue;
+      // …and if it makes sense: not under the floor, and as far from each camera as the ball's size
+      // in that camera's picture says. Slightly-off rulers in one camera can make the lines of sight
+      // meet in the wrong place; this catches that.
+      if(model === 'ball' && s.p.up < R*0.5 - 0.15){ F.stereoRejected = (F.stereoRejected || 0) + 1; continue; }
+      const sizeOk = (cc, dd) => { if(!dd || dd.edge || dd.merged || dd.d < 8) return true; const z = camDepth(cc, s.p), zs = cc.f*D/dd.d; return Math.abs(z - zs) < 0.2*zs; };
+      if(model === 'ball' && (!sizeOk(c, det) || !sizeOk(oc, od))){ F.stereoRejected = (F.stereoRejected || 0) + 1; continue; }
       od.used = true;
       const q = model === 'ball' ? {air: s.p, floor: {...s.p, up: R}} : {air: {...s.p, up: 0}, floor: {...s.p, up: 0}};
       if(addPoint(cam, c, {...q, kind: 'stereo', gap: s.gap, angle: s.angle, t: od.t})) added++;
@@ -1014,10 +1156,10 @@ function trackFrame(cam, W, H, t){
     }
     cam.trail.push({x:u, y:v, t, d:dPx, edge: best.edge}); if(cam.trail.length > 240) cam.trail.shift();
     cam.last = {x:u, y:v, t, d:dPx};
-    cam.dets.push({t, u, v, d: dPx, edge: best.edge}); while(cam.dets.length && t - cam.dets[0].t > 1000) cam.dets.shift();
+    cam.dets.push({t, u, v, d: dPx, edge: best.edge, merged: !!best.merged}); while(cam.dets.length && t - cam.dets[0].t > 1000) cam.dets.shift();
     cam.raw.push({t: t + cam.clock, u, v}); while(cam.raw.length && t + cam.clock - cam.raw[0].t > 3000) cam.raw.shift();
     cam.lockedAt = t; cam.state = 'LOCK';
-    if(worldMode && c) fuse(cam, c, {t, u, v, d: dPx, edge: best.edge}, model);
+    if(worldMode && c) fuse(cam, c, {t, u, v, d: dPx, edge: best.edge, merged: !!best.merged}, model);
   } else { cam.state = T.holding ? 'holding' : 'searching'; if(!T.holding){ cam.last = null; cam.track = null; } }
 
   if(cam.i === 0) autoSync(t);

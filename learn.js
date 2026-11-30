@@ -12,7 +12,7 @@
 //  7. Saved setup       – rulers, walls, colours and sliders survive a reload
 // =========================================================================
 const Learn = (() => {
-  const CODE_VERSION = '3.0';
+  const CODE_VERSION = '3.1';
   const q = id => document.getElementById(id);
   const LABELS = {ball: 'Ball', 'rc-car': 'RC Car', 'not-target': 'Not target'};
   const RUNS = ['Free run', '1 Ball sitting still', '2 Ball rolling', '3 Ball thrown and bounced', '4 Ball into a wall',
@@ -190,28 +190,31 @@ const Learn = (() => {
     return S.lib.filter(e => e.split === 'train' && e.label === active()).length >= 3;
   }
   // Score a crop against the library: how close to the target examples vs everything else.
-  function judge(canvas){
+  // `ease` lowers the bar a little for a ball that is already tracked and moving (motion blur).
+  function judge(canvas, ease = 0){
     const fp = fingerprint(canvas), tgt = active(), T = [], N = [];
     for(const e of S.lib){ if(e.split !== 'train') continue; (e.label === tgt ? T : N).push(cosine(fp, e.fp)); }
     const top = (a, k = 3) => a.length ? a.sort((m, n) => n - m).slice(0, k).reduce((s, x) => s + x, 0) / Math.min(k, a.length) : null;
     const sT = top(T), sN = top(N);
     const base = S.ai.kind === 'ai' ? 0.45 : 0.6;               // with no "not" examples, need at least this much likeness
     const k = strictness();
-    const ok = sT != null && sT >= base + 0.25*k && (sN == null || sT - sN >= 0.15*k);
+    const ok = sT != null && sT >= base + 0.25*k - ease && (sN == null || sT - sN >= 0.15*k - ease*1.5);
     return {ok, sT, sN, score: sT - (sN ?? base), kind: S.ai.kind, fp};
   }
   // Called by the tracker after colour + shape picked candidates.
   //  fresh = picking a new target: test the top 3, keep the best that LOOKS right
-  //  locked = re-check the current target 4× a second; two fails in a row drop it
-  function check({best, cands, fresh, s, t, rank, key = 0}){
+  //  locked = re-check the current target 4× a second. A still target is dropped after two fails in
+  //  a row. A target that already passed and is MOVING believably (a rolling, blurred ball looks
+  //  less like still photos) gets a slightly lower bar and is only dropped after 5 fails (~1.25 s).
+  function check({best, cands, fresh, s, t, rank, key = 0, moving = false}){
     const snapC = S.snaps[key];
     if(!ready() || !snapC) return {best, v: null};
     const V = S.vs[key] ||= {vAt: -1e9, vFails: 0, lastV: null, lastFresh: -1e9};   // each camera keeps its own state
     const box = b => ({cx: (b.x0 + b.x1 + 1)/2*s, cy: (b.y0 + b.y1 + 1)/2*s, size: Math.max(b.x1 - b.x0 + 1, b.y1 - b.y0 + 1)*s*1.3});
-    const judgeBox = b => {
-      const bx = box(b), ck = `${key}:${Math.round(bx.cx/32)},${Math.round(bx.cy/32)},${Math.round(bx.size/24)}`;
+    const judgeBox = (b, ease = 0) => {
+      const bx = box(b), ck = `${key}:${ease}:${Math.round(bx.cx/32)},${Math.round(bx.cy/32)},${Math.round(bx.size/24)}`;
       const hitc = S.cache.get(ck); if(hitc && t - hitc.t < 300) return hitc.v;
-      const v = judge(crop(snapC, bx.cx, bx.cy, bx.size, 224)); S.cache.set(ck, {t, v});
+      const v = judge(crop(snapC, bx.cx, bx.cy, bx.size, 224), ease); S.cache.set(ck, {t, v});
       if(S.cache.size > 200) S.cache.clear();
       return v;
     };
@@ -222,18 +225,21 @@ const Learn = (() => {
       let pick = null;
       for(const b of ranked){ b.v = judgeBox(b); if(b.v.ok && (!pick || b.v.score > pick.v.score)) pick = b; }
       for(const b of ranked) if(b !== pick && b.v && Math.abs(b.v.score) < 0.04) suggest(snapC, box(b), active(), 'unsure', 'library check was borderline', false);
-      V.vAt = t; V.vFails = 0; V.lastV = pick ? pick.v : null;
+      V.vAt = t; V.vFails = 0; V.lastV = pick ? pick.v : null; V.trusted = !!pick;
       if(pick && rec()) rec().vChecked++, rec().vPassed++;
       else if(ranked.length && rec()) rec().vChecked++;
       return {best: pick, v: pick ? pick.v : (ranked[0] && ranked[0].v) || null, rejectedAll: !pick && ranked.length > 0};
     }
     if(best && t - V.vAt > 250){
-      V.vAt = t; best.v = judgeBox(best);
+      const easy = moving && V.trusted;
+      V.vAt = t; best.v = judgeBox(best, easy ? 0.06 : 0);
       if(rec()){ rec().vChecked++; if(best.v.ok) rec().vPassed++; }
-      if(best.v.ok){ V.vFails = 0; V.lastV = best.v; }
-      else if(++V.vFails >= 2){
-        V.vFails = 0; V.lastV = null;
-        suggest(snapC, box(best), 'not-target', 'high', 'locked on, but the library says it is not the target', true);
+      if(best.v.ok){ V.vFails = 0; V.lastV = best.v; V.trusted = true; }
+      else if(++V.vFails >= (easy ? 5 : 2)){
+        V.vFails = 0; V.lastV = null; V.trusted = false;
+        // a moving target that passed before is probably the real ball, blurred: don't pre-tick it as "not target"
+        if(easy) suggest(snapC, box(best), active(), 'unsure', 'moving and tracked, but the library was unsure: check this one', false);
+        else suggest(snapC, box(best), 'not-target', 'high', 'locked on, but the library says it is not the target', true);
         event(t, 'verify_fail', 'Lock dropped: colour and shape matched, but it did not look like the examples');
         return {best: null, v: best.v, dropped: true};
       }
@@ -484,7 +490,7 @@ const Learn = (() => {
     const out = {}; for(const id of ids){ const el = q(id); if(el) out[id] = el.type === 'checkbox' ? el.checked : el.value; }
     const pose = c => c ? {heightFt: +c.h.toFixed(3), tiltDeg: +(c.tilt*180/Math.PI).toFixed(2), yawDeg: +(c.yaw*180/Math.PI).toFixed(2), focalPx: +c.f.toFixed(1),
       xFt: +c.C.x.toFixed(3), outFt: +c.C.f.toFixed(3)} : null;
-    return {...out, samples: samples.map(s => s.hsv.map(v => +v.toFixed(3))), rulers: cams.map(c => c.rulers), walls,
+    return {...out, samples: samples.map(s => s.hsv.map(v => +v.toFixed(3)).concat(s.cam == null ? [] : [s.cam])), adapted: cams.map(c => c.adapt ? c.adapt.hsv.map(v => +v.toFixed(3)) : null), rulers: cams.map(c => c.rulers), walls,
       cameras: cams.map(c => ({active: isActive(c), resolution: c.res, pose: pose(calib(c))})),
       fingerprint: S.ai.kind === 'ai' ? S.ai.name : 'basic', codeVersion: CODE_VERSION, userAgent: navigator.userAgent};
   }
