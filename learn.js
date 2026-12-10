@@ -1,5 +1,5 @@
 // =========================================================================
-// Tracker Eye: learning, recording and reports
+// StormLock: learning, recording and reports
 //
 //  1. Example library   – photos of "ball", "rc-car", "not-target", from a folder,
 //                         from the live feed, or from the Inbox
@@ -180,7 +180,7 @@ const Learn = (() => {
     await ensureZip(); const z = new JSZip();
     for(const e of S.lib) z.file(`examples/${e.label}/${e.split}_${e.id}.jpg`, toDataURL(e.canvas).split(',')[1], {base64: true});
     z.file('examples/library.json', JSON.stringify(S.lib.map(e => ({id: e.id, label: e.label, split: e.split, source: e.source, added: e.added})), null, 1));
-    download(await z.generateAsync({type: 'blob'}), `tracker-library_${new Date().toISOString().slice(0, 10)}.zip`);
+    download(await z.generateAsync({type: 'blob'}), `stormlock-library_${new Date().toISOString().slice(0, 10)}.zip`);
   }
 
   // ---------------------------------------------------------------- verifier
@@ -514,7 +514,7 @@ const Learn = (() => {
       for(const m of r.media) if(m.chunks.length){ const ext = (m.mime || '').includes('mp4') ? 'mp4' : 'webm'; z.file(`video-cam${m.cam + 1}.${ext}`, new Blob(m.chunks, {type: m.mime || 'video/webm'})); }
       z.file('report.html', reportHTML(sum, prev, worst, settings, r));
       const blob = await z.generateAsync({type: 'blob'});
-      download(blob, `tracker-report_${sum.run.replace(/[^A-Za-z0-9]+/g, '-')}_${stamp}.zip`);
+      download(blob, `stormlock-report_${sum.run.replace(/[^A-Za-z0-9]+/g, '-')}_${stamp}.zip`);
       S.lastReport = sum;
       flash('Report saved to your Downloads. Attach the zip in the chat with Claude.');
     } finally { q('reportBtn').disabled = false; q('reportBtn').textContent = 'Make report'; }
@@ -536,14 +536,14 @@ const Learn = (() => {
       ['Library checks passed', s.verifier.checks ? `${s.verifier.passed}/${s.verifier.checks}` : 'not in use', ''],
       ['Seen by both cameras (3D triangulated)', s.cameras > 1 ? `${s.stereoPct}% of frames · rays meet within ${s.rayGapMedianFt ?? '—'} ft` : 'one camera', s.cameras > 1 ? better('stereoPct', false) : '']
     ];
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tracker report · ${esc(s.run)}</title>
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>StormLock report · ${esc(s.run)}</title>
 <style>:root{--bg:#0e1214;--p:#161c1f;--l:#273136;--fg:#dfe7ea;--d:#7f8f96;--g:#3cff8f;--r:#ff5a4f;--b:#3aa0ff}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,Menlo,monospace;padding:24px max(16px,4vw)}
 h1{font:700 26px system-ui;margin:0}h2{font:600 12px ui-monospace;letter-spacing:.12em;text-transform:uppercase;color:var(--d);margin:28px 0 10px}
 .meta{color:var(--d)}table{border-collapse:collapse;width:100%;max-width:820px}td{border-bottom:1px solid var(--l);padding:7px 10px}td:nth-child(2){font-weight:700}
 .up{color:var(--g)}.down{color:var(--r)}.eq{color:var(--d)}.f{background:var(--p);border:1px solid var(--l);border-radius:6px;padding:12px;margin:0 0 14px}
 .f img{width:100%;border-radius:4px;display:block;margin-top:8px}.k{color:var(--r);font-weight:700}pre{background:var(--p);padding:12px;border-radius:6px;overflow:auto}</style></head><body>
-<h1>Tracker report</h1><p class="meta">${esc(s.run)} · ${new Date(s.date).toLocaleString()} · version ${esc(s.version)} · ${s.durationS}s · ${s.frames} frames${s.replay ? ' · replayed video' : ''}</p>
+<h1>StormLock report</h1><p class="meta">${esc(s.run)} · ${new Date(s.date).toLocaleString()} · version ${esc(s.version)} · ${s.durationS}s · ${s.frames} frames${s.replay ? ' · replayed video' : ''}</p>
 <h2>Scoreboard${p ? ` (compared with version ${esc(p.version)})` : ''}</h2><table>${rows.map(rw => `<tr><td>${rw[0]}</td><td>${esc(rw[1])}</td><td>${rw[2]}</td></tr>`).join('')}</table>
 <h2>What failed</h2><p class="meta">${Object.entries(s.failureCounts).map(([k, n]) => `${k}: ${n}`).join(' · ') || 'No failures caught.'}</p>
 ${worst.map((f, i) => `<div class="f"><span class="k">#${i + 1} ${esc(f.kind)}</span> at ${((f.t - r.startPerf)/1000).toFixed(2)} s · ${esc(f.note)}<img src="${f.file}" alt="Filmstrip of failure ${i + 1}"></div>`).join('')}

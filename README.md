@@ -1,6 +1,6 @@
-# Tracker Eye
+# StormLock
 
-A browser-based object tracker built for a school Maker Faire project.
+A two-camera ball tracking system that predicts where a ball will go and aims air vortex cannons at it, built for a school Maker Faire project. (Formerly "Tracker Eye".)
 
 - Locks onto a target by colour (with round-shape filtering for balls)
 - Predicts where it is going: 3D gravity + bounces for balls, turning arcs for cars
