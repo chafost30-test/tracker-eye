@@ -141,7 +141,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
     </div>
     <section data-pane="track">
       <button id="launchBtn">Connect launcher</button>
-      <p class="hint" id="launchInfo" aria-live="polite">Plug in the ESP32, connect, then press Space to fire.</p>
+      <p class="hint" id="launchInfo" aria-live="polite">Space: pin where the ball will be in 1 s and fire then. Shift+Space: fire now. Esc: cancel.</p>
       <h2>Cameras</h2>
       <div class="row"><select id="cam" aria-label="Camera 1"><option value="">— camera 1 —</option></select><button id="start" style="flex:0 0 auto;width:auto">Start 1</button><button id="stop" style="flex:0 0 auto;width:auto">Stop</button></div>
       <div class="row"><select id="cam2" aria-label="Camera 2"><option value="">— camera 2 —</option></select><button id="start2" style="flex:0 0 auto;width:auto">Start 2</button><button id="stop2" style="flex:0 0 auto;width:auto">Stop</button></div>
@@ -702,6 +702,7 @@ function drawViews(W, H, c, cam){
     for(const b of viewPred.bounces){ const [x, y] = P(b); cross(x, y); }
   }
   if(mapTrail.length){ const [x, y] = P(mapTrail[mapTrail.length-1]); dot(x, y, 6, '#3cff8f'); }
+  if(shot?.world){ const [x, y] = P(shot.world); dot(x, y, 7, '#ff3b3b'); }
   for(const k of camsC){                                  // each camera: a triangle pointing where it looks
     const [x, y] = P(k.C), a = k.yaw;
     ctx.fillStyle = k.cam === 0 ? '#dfe7ea' : '#ffb020'; ctx.beginPath();
@@ -740,6 +741,7 @@ function drawViews(W, H, c, cam){
     for(const b of viewPred.bounces){ const [x, y] = S({f:b.f, up:0}); cross(x, y); }
   }
   if(mapTrail.length){ const [x, y] = S(mapTrail[mapTrail.length-1]); dot(x, y, 6, '#3cff8f'); }
+  if(shot?.world){ const [x, y] = S(shot.world); dot(x, y, 7, '#ff3b3b'); }
   ctx.restore();
 }
 $('rFar').onclick = () => startRuler('far');
@@ -777,7 +779,7 @@ function processFrame(cam, frameT, source = cam.vid){
   if(cv.width !== W){ cv.width = W; cv.height = H; }
   ctx.save(); if($('mirror').checked){ ctx.translate(W,0); ctx.scale(-1,1); } ctx.drawImage(source, 0, 0, W, H); ctx.restore();
   trackFrame(cam, W, H, frameT - (cam.clock || 0));          // camera 2's clock, corrected by auto-sync
-  drawCross(W,H); drawRulers(cam, W, H);
+  drawCross(W,H); drawRulers(cam, W, H); drawPin(cam, W, H);
   if(cam === primary()) Learn.afterDraw(frameT, activeCams().filter(c => !c.cv.hidden).map(c => c.cv));
   cam.frames++;
   const now = performance.now();
@@ -1160,7 +1162,7 @@ function trackFrame(cam, W, H, t){
     cam.last = {x:u, y:v, t, d:dPx};
     cam.dets.push({t, u, v, d: dPx, edge: best.edge, merged: !!best.merged}); while(cam.dets.length && t - cam.dets[0].t > 1000) cam.dets.shift();
     cam.raw.push({t: t + cam.clock, u, v}); while(cam.raw.length && t + cam.clock - cam.raw[0].t > 3000) cam.raw.shift();
-    cam.lockedAt = t; cam.state = 'LOCK';
+    cam.lockedAt = t; cam.state = 'LOCK'; cam.seenWall = performance.now();
     if(worldMode && c) fuse(cam, c, {t, u, v, d: dPx, edge: best.edge, merged: !!best.merged}, model);
   } else { cam.state = T.holding ? 'holding' : 'searching'; if(!T.holding){ cam.last = null; cam.track = null; } }
 
@@ -1168,7 +1170,7 @@ function trackFrame(cam, W, H, t){
   // Prediction: the shared 3D one when calibrated, otherwise this camera's pixels
   const fusedFresh = worldMode && F.trail.length && t - F.lastAccept < 400;
   let pr = null;
-  if(fusedFresh){ pr = predictWorld(t, ahead, model); F.pr = pr; F.t = t; }
+  if(fusedFresh){ pr = predictWorld(t, ahead, model); F.pr = pr; F.t = t; F.wall = performance.now(); }
   else if(best){ pr = predictScreenCam(cam, t, ahead, model, u, v, !!c); cam.track = {at: pr.at, t, d: dPx}; }
   // a camera without its own rulers can't use the shared 3D prediction to know where to look,
   // so it always keeps its own on-screen track
@@ -1237,6 +1239,44 @@ function trackFrame(cam, W, H, t){
   }
 }
 const primaryCalibrated = () => cams.find(k => calib(k)) || cams[0];
+
+// ---- Pin: where the ball will be PIN_S seconds after Space was pressed -----
+const PIN_S = 1;
+let shot = null;            // {world, screen:[cam1, cam2], at, unsure}
+// Predict from the newest data. "age" covers the time since that frame was processed.
+function makePin(){
+  const now = performance.now(), model = $('model').value;
+  const pin = {world: null, screen: [null, null], at: now + PIN_S*1000, unsure: false};
+  if(model !== 'accel' && F.trail.length && F.wall && now - F.wall < 300){
+    const tau = PIN_S + (now - F.wall)/1000, pr = predictWorld(F.t, tau, model);
+    pin.world = {...pr.atW(tau)}; pin.unsure = !!pr.unsure;
+  }
+  for(const cam of cams){
+    if(cam.state !== 'LOCK' || !cam.last || now - cam.seenWall > 300 || (pin.world && calib(cam))) continue;
+    const tau = PIN_S + (now - cam.seenWall)/1000;
+    pin.screen[cam.i] = predictScreenCam(cam, cam.last.t, tau, model, cam.last.x, cam.last.y, !!calib(cam)).at(tau);
+  }
+  return pin.world || pin.screen.some(Boolean) ? pin : null;
+}
+function drawPin(cam, W, H){
+  if(!shot) return;
+  const now = performance.now();
+  if(now > shot.at + 2000){ shot = null; return; }      // stays up 2 s after the moment
+  const c = calib(cam);
+  let q = shot.world && c ? worldToPx(c, shot.world) : shot.screen[cam.i];
+  if(!q) return;
+  const off = q[0] < 0 || q[0] > W || q[1] < 0 || q[1] > H;
+  const x = Math.max(20, Math.min(W - 20, q[0])), y = Math.max(46, Math.min(H - 10, q[1]));
+  const left = (shot.at - now)/1000;
+  ctx.save(); ctx.strokeStyle = ctx.fillStyle = '#ff3b3b'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y - 26); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x, y - 34, 10, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, 18, 0, 7); ctx.stroke();
+  ctx.font = '600 20px "JetBrains Mono", monospace';
+  ctx.fillText((left > 0 ? left.toFixed(1) + ' s' : 'NOW') + (off ? ' (off screen)' : ''), Math.min(x + 24, W - 190), y - 28);
+  if(shot.world && c) floorRing(c, shot.world.x, shot.world.f, 0.3, '#ff3b3b');
+  ctx.restore();
+}
 
 // ---- Prediction ----------------------------------------------------------
 // World engines (feet) use the shared 3D track from all cameras; the screen engine
@@ -1530,7 +1570,7 @@ layout();
       return;
     }
     port = p; writer = p.writable.getWriter(); btn.textContent = 'Disconnect launcher';
-    say('Connected. Press Space to fire.');
+    say('Connected. Space: pin and fire in 1 s. Shift+Space: fire now.');
     listen(p);
   }
   // Show the board's answers; when the cable is pulled, tidy up.
@@ -1550,6 +1590,7 @@ layout();
     if(p === port) disconnect('Launcher disconnected.');
   }
   async function disconnect(msg){
+    cancel();
     const p = port, w = writer, r = reader;
     port = writer = reader = null; btn.textContent = 'Connect launcher'; say(msg);
     try{ await r?.cancel(); r?.releaseLock(); }catch(e){}
@@ -1567,12 +1608,34 @@ layout();
     if(port) await disconnect('Disconnected.'); else await connect();
     busy = false;
   };
-  // While connected, Space only fires: it must not also click a button or tick a box.
-  const isFire = e => port && e.code === 'Space' && !e.metaKey && !e.ctrlKey && !e.altKey
+  // Space pins and fires 1 s later; Shift+Space fires at once.
+  let pending = null;
+  function cancel(){
+    if(!pending) return false;
+    clearTimeout(pending); pending = null; shot = null;
+    return true;
+  }
+  function pinAndFire(){
+    if(pending) return;                       // one shot waiting at a time
+    shot = makePin();
+    if(!shot){ say('No ball locked, so nothing pinned or fired.'); return; }
+    const guess = shot.unsure ? ' (rough guess)' : '';
+    if(!port){ say('Pinned' + guess + '. No launcher connected, so it will not fire.'); return; }
+    say('Pinned' + guess + '. Firing in 1 s (Esc cancels).');
+    pending = setTimeout(() => { pending = null; if(port) send('F 0 100'); }, PIN_S*1000);
+  }
+  // Space must not also click a button or tick a box.
+  const isSpace = e => e.code === 'Space' && !e.metaKey && !e.ctrlKey && !e.altKey
     && !(e.target instanceof Element && e.target.closest('textarea, select, input:not([type=range]):not([type=checkbox])'))
     && document.getElementById('inboxModal').hidden && document.getElementById('libModal').hidden;
-  addEventListener('keydown', e => { if(isFire(e)){ e.preventDefault(); if(!e.repeat) send('F 0 100'); } });
-  addEventListener('keyup', e => { if(isFire(e)) e.preventDefault(); });
+  addEventListener('keydown', e => {
+    if(e.key === 'Escape' && cancel()) say('Shot cancelled.');
+    if(!isSpace(e)) return;
+    e.preventDefault();
+    if(e.repeat) return;
+    if(!e.shiftKey) pinAndFire(); else if(port) send('F 0 100'); else say('Connect the launcher first.');
+  });
+  addEventListener('keyup', e => { if(isSpace(e)) e.preventDefault(); });
 })();
 </script>
 </body>
